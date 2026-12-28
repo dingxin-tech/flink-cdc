@@ -144,23 +144,22 @@ public class SessionManageOperator extends AbstractStreamOperatorAdapter<Event>
                                     ? dataChangeEvent.before()
                                     : dataChangeEvent.after(),
                             tableId);
-            SessionIdentifier sessionIdentifier =
-                    SessionIdentifier.of(
-                            options.getProject(),
-                            MaxComputeUtils.getSchema(options, tableId),
-                            tableId.getTableName(),
-                            partitionName);
-            if (!sessionCache.containsKey(sessionIdentifier)) {
-                CreateSessionResponse response =
-                        (CreateSessionResponse)
-                                sendRequestToOperator(new CreateSessionRequest(sessionIdentifier));
-                sessionCache.put(sessionIdentifier, response.getSessionId());
+            // An upsert only replaces keys in its own partition.
+            if (dataChangeEvent.op() == OperationType.UPDATE
+                    && partitionName != null
+                    && dataChangeEvent.before() != null
+                    && !schemaMaps.get(tableId).primaryKeys().isEmpty()) {
+                String previous = extractPartition(dataChangeEvent.before(), tableId);
+                if (!partitionName.equals(previous)) {
+                    emitToPartition(
+                            DataChangeEvent.deleteEvent(
+                                    tableId,
+                                    dataChangeEvent.before(),
+                                    new HashMap<>(dataChangeEvent.meta())),
+                            previous);
+                }
             }
-            dataChangeEvent
-                    .meta()
-                    .put(Constant.TUNNEL_SESSION_ID, sessionCache.get(sessionIdentifier));
-            dataChangeEvent.meta().put(Constant.MAXCOMPUTE_PARTITION_NAME, partitionName);
-            output.collect(new StreamRecord<>(dataChangeEvent));
+            emitToPartition(dataChangeEvent, partitionName);
         } else if (element.getValue() instanceof FlushEvent) {
             LOG.info(
                     "operator {} handle FlushEvent begin, wait for sink writers flush success",
@@ -192,6 +191,26 @@ public class SessionManageOperator extends AbstractStreamOperatorAdapter<Event>
             output.collect(element);
             LOG.warn("unknown element {}", element.getValue());
         }
+    }
+
+    private void emitToPartition(DataChangeEvent dataChangeEvent, String partitionName)
+            throws IOException, ExecutionException, InterruptedException {
+        TableId tableId = dataChangeEvent.tableId();
+        SessionIdentifier sessionIdentifier =
+                SessionIdentifier.of(
+                        options.getProject(),
+                        MaxComputeUtils.getSchema(options, tableId),
+                        tableId.getTableName(),
+                        partitionName);
+        if (!sessionCache.containsKey(sessionIdentifier)) {
+            CreateSessionResponse response =
+                    (CreateSessionResponse)
+                            sendRequestToOperator(new CreateSessionRequest(sessionIdentifier));
+            sessionCache.put(sessionIdentifier, response.getSessionId());
+        }
+        dataChangeEvent.meta().put(Constant.TUNNEL_SESSION_ID, sessionCache.get(sessionIdentifier));
+        dataChangeEvent.meta().put(Constant.MAXCOMPUTE_PARTITION_NAME, partitionName);
+        output.collect(new StreamRecord<>(dataChangeEvent));
     }
 
     private void emitLatestSchema(TableId tableId) throws Exception {
